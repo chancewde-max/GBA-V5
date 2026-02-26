@@ -1341,54 +1341,63 @@ const GBA_FILES = [
   'io.js','audio.js','video.js',
   'video/proxy.js','video/software.js',
   'irq.js','keypad.js','sio.js','savedata.js','gpio.js',
-  'gba.js'   // ← main entry point that defines GameBoyAdvance
+  'gba.js'
 ];
 
-// Sources in priority order — /js/ works once you run setup.sh and upload the js/ folder
-const SOURCES = [
-  '/js/',
-  'https://raw.githubusercontent.com/andychase/gbajs2/master/js/',
-  'https://cdn.jsdelivr.net/gh/andychase/gbajs2@master/js/',
-];
+function injectScript(src) {
+  return new Promise((resolve, reject) => {
+    // Don't double-load
+    if (document.querySelector(`script[data-gba="${src}"]`)) { resolve(); return; }
+    const s = document.createElement('script');
+    s.setAttribute('data-gba', src);
+    s.src = src;
+    const t = setTimeout(() => { s.remove(); reject(new Error(`Timeout: ${src}`)); }, 15000);
+    s.onload  = () => { clearTimeout(t); resolve(); };
+    s.onerror = () => { clearTimeout(t); s.remove(); reject(new Error(`HTTP 404 for ${src}`)); };
+    document.head.appendChild(s);
+  });
+}
 
 async function loadEngineFrom(base) {
-  // Fetch all files in parallel, then eval them ALL in one call.
-  // This is critical — eval-ing each file separately creates isolated scopes,
-  // so MemoryView defined in util.js is invisible to core.js etc.
-  const codes = await Promise.all(
-    GBA_FILES.map(async f => {
-      const r = await fetch(base + f);
-      if (!r.ok) throw new Error(`HTTP ${r.status} for ${base + f}`);
-      return await r.text();
-    })
-  );
-  (0, eval)(codes.join('\n;\n'));
+  for (const f of GBA_FILES) {
+    await injectScript(base + f);
+  }
 }
 
 async function initGBAEngine() {
   if (engineReady) return;
 
+  // Remove any previously injected GBA scripts so we can retry a different source
+  document.querySelectorAll('script[data-gba]').forEach(s => s.remove());
+
+  const SOURCES = [
+    { label: 'self-hosted',           base: '/js/' },
+    { label: 'raw.githubusercontent', base: 'https://raw.githubusercontent.com/andychase/gbajs2/master/js/' },
+    { label: 'jsdelivr',              base: 'https://cdn.jsdelivr.net/gh/andychase/gbajs2@master/js/' },
+  ];
+
   const errors = [];
-  for (const base of SOURCES) {
+  for (const src of SOURCES) {
     try {
-      const label = base.startsWith('/') ? 'self-hosted' : new URL(base).hostname;
-      setStatus('Loading engine from ' + label + '...');
-      await loadEngineFrom(base);
-      // gbajs2 exposes GameBoyAdvance via gba.js
-      if (typeof GameBoyAdvance === 'undefined') throw new Error('GameBoyAdvance class not found after load');
+      setStatus('Loading engine from ' + src.label + '...');
+      // Clean up scripts from previous failed attempt
+      document.querySelectorAll('script[data-gba]').forEach(s => s.remove());
+      await loadEngineFrom(src.base);
+      if (typeof GameBoyAdvance === 'undefined') throw new Error('GameBoyAdvance class not defined after loading all scripts');
       engineReady = true;
       setStatus('Engine ready');
       return;
     } catch(e) {
-      const lbl = base.startsWith('/') ? 'self-hosted' : new URL(base).hostname;
-      errors.push(lbl + ': ' + e.message);
-      console.warn('[GBA Vault] Source failed:', base, e.message);
+      errors.push(src.label + ': ' + e.message);
+      console.warn('[GBA Vault] Source failed:', src.label, e.message);
     }
   }
 
   throw new Error(
     'Could not load GBA engine.\n\nAttempted:\n' + errors.join('\n') + '\n\n' +
-    'Try opening in an incognito window, or disable browser extensions.'
+    '• If self-hosted shows 404: run setup.sh and upload the js/ folder to GitHub\n' +
+    '• If CDNs show "class not defined": open browser console (F12) and look for\n' +
+    '  the actual JS error — there may be a script blocked by CSP or an ad blocker'
   );
 }
 
@@ -1418,6 +1427,7 @@ function showErrDialog(msg) {
 async function retryEngineLoad() {
   document.getElementById('gbaErrDialog')?.remove();
   engineReady = false;
+  document.querySelectorAll('script[data-gba]').forEach(s => s.remove());
   setStatus('Retrying...');
   try {
     await initGBAEngine();
